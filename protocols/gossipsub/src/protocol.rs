@@ -22,7 +22,7 @@ use std::{collections::HashMap, convert::Infallible, io, pin::Pin};
 
 use asynchronous_codec::{Decoder, Encoder, Framed};
 use byteorder::{BigEndian, ByteOrder};
-use bytes::BytesMut;
+use bytes::{Buf, BytesMut};
 use futures::prelude::*;
 use libp2p_core::{InboundUpgrade, OutboundUpgrade, UpgradeInfo};
 use libp2p_identity::{PeerId, PublicKey};
@@ -300,43 +300,68 @@ impl Encoder for GossipsubCodec {
     }
 }
 
-/// Validate RPC limits by parsing the wire format without allocating.
+/// What [`validate_rpc_limits`] found out about the next RPC in the buffer.
+enum RpcLimits {
+    /// The RPC has not arrived completely yet.
+    Incomplete,
+    /// The RPC is within the limits and can be decoded as it is.
+    Within,
+    /// The RPC has more publish messages than allowed.
+    TooManyPublishMessages {
+        /// The length of the RPC in the buffer, including its length prefix.
+        frame_len: usize,
+        /// The RPC without the publish messages beyond the limit.
+        trimmed: Vec<u8>,
+    },
+}
+
+/// Validate RPC limits by parsing the wire format. Nothing is allocated for an RPC that is within
+/// the limits.
 ///
 /// The size limit is applied to the single length-delimited message declared by
 /// the length prefix, not to `buf` as a whole: `buf` may already hold the head of
 /// the next message when two valid messages arrive in one read.
+///
+/// An RPC with more than `max_publish_messages` publish messages is not an error. The messages
+/// beyond the limit are left out of what gets decoded, and the rest of the RPC stands, as for
+/// control messages beyond `max_control_messages`. Failing the RPC would end the substream, and
+/// with it everything else the peer sends, over messages that we do not have to look at.
 fn validate_rpc_limits(
     mut buf: &[u8],
     max_message_size: usize,
     max_publish_messages: usize,
     max_control_message_size: usize,
-) -> io::Result<bool> {
+) -> io::Result<RpcLimits> {
     // Consume length prefix and get message bytes from length-prefixed buffer for validation
     if !consume_message_prefix(&mut buf, max_message_size)? {
-        return Ok(false);
+        return Ok(RpcLimits::Incomplete);
     }
+    let message = buf;
 
     let mut publish_count = 0;
     let mut control_size = 0;
+    // The fields to decode, once a field has been left out.
+    let mut trimmed: Option<Vec<u8>> = None;
     while !buf.is_empty() {
         let field_start = buf;
         let (tag, wire_type) = decode_field_tag(&mut buf)?;
         consume_message(wire_type, tag, &mut buf)?;
+        let field = &field_start[..field_start.len() - buf.len()];
         match tag {
             // Publish (2) - count messages
             2 => {
                 publish_count += 1;
                 if publish_count > max_publish_messages {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "too many publish messages",
-                    ));
+                    // Leave this field out. A sequence of whole fields is a valid message.
+                    trimmed.get_or_insert_with(|| {
+                        message[..message.len() - field_start.len()].to_vec()
+                    });
+                    continue;
                 }
             }
             // Control message - validate and accumulate size
             1 | 3 => {
-                let field_size = field_start.len() - buf.len();
-                control_size += field_size;
+                control_size += field.len();
                 if control_size > max_control_message_size {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -347,8 +372,18 @@ fn validate_rpc_limits(
             // Unknown fields - skip
             _ => {}
         }
+        if let Some(trimmed) = trimmed.as_mut() {
+            trimmed.extend_from_slice(field);
+        }
     }
-    Ok(true)
+
+    Ok(match trimmed {
+        Some(trimmed) => RpcLimits::TooManyPublishMessages {
+            frame_len: prost::encoding::encoded_len_varint(message.len() as u64) + message.len(),
+            trimmed,
+        },
+        None => RpcLimits::Within,
+    })
 }
 
 impl Decoder for GossipsubCodec {
@@ -356,19 +391,30 @@ impl Decoder for GossipsubCodec {
     type Error = prost_codec::Error;
 
     fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
-        // Pre-validate: discard if limits exceeded
-        if !validate_rpc_limits(
+        // Pre-validate: fail if limits exceeded
+        let mut rpc = match validate_rpc_limits(
             src.as_ref(),
             self.global_max_transmit_size,
             self.max_publish_messages,
             self.max_control_message_size,
         )? {
-            return Ok(None);
-        };
-
-        // Safe to decode with prost
-        let Some(mut rpc) = self.codec.decode(src)? else {
-            return Ok(None);
+            RpcLimits::Incomplete => return Ok(None),
+            RpcLimits::Within => {
+                // Safe to decode with prost
+                let Some(rpc) = self.codec.decode(src)? else {
+                    return Ok(None);
+                };
+                rpc
+            }
+            RpcLimits::TooManyPublishMessages { frame_len, trimmed } => {
+                tracing::debug!(
+                    kept = self.max_publish_messages,
+                    "received too many publish messages; ignoring the excess"
+                );
+                src.advance(frame_len);
+                proto::Rpc::decode(&trimmed[..])
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+            }
         };
 
         // Store valid messages.
@@ -884,18 +930,68 @@ mod tests {
             500,
         );
 
-        // Create RPC with 501 publish messages (one over limit)
+        // Create RPC with 501 publish messages (one over limit), a subscription, which is
+        // encoded before them, and a GRAFT, which is encoded after them.
         let rpc = proto::Rpc {
-            publish: (0..501).map(|_| proto::Message::default()).collect(),
+            subscriptions: vec![proto::rpc::SubOpts {
+                subscribe: Some(true),
+                topic_id: Some("topic".into()),
+                ..Default::default()
+            }],
+            publish: (0..501u16)
+                .map(|i| proto::Message {
+                    data: Some(i.to_be_bytes().to_vec()),
+                    ..Default::default()
+                })
+                .collect(),
+            control: Some(proto::ControlMessage {
+                graft: vec![proto::ControlGraft {
+                    topic_id: Some("topic".into()),
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        // Another RPC follows it in the same buffer.
+        let next = proto::Rpc {
+            publish: vec![proto::Message::default()],
             ..Default::default()
         };
 
         let mut buf = BytesMut::new();
         codec.encode(rpc, &mut buf).unwrap();
-        let result = codec.decode(&mut buf);
+        codec.encode(next, &mut buf).unwrap();
 
-        let err = result.unwrap_err().source().unwrap().to_string();
-        assert_eq!(err, "too many publish messages");
+        // The RPC is decoded without the message beyond the limit. The messages are unsigned,
+        // so the codec reports them as invalid, each with its data.
+        let HandlerEvent::Message {
+            rpc,
+            invalid_messages,
+        } = codec.decode(&mut buf).unwrap().unwrap()
+        else {
+            panic!("Must decode a message");
+        };
+        assert_eq!(invalid_messages.len(), 500);
+        for (i, (message, _)) in invalid_messages.iter().enumerate() {
+            assert_eq!(message.data, (i as u16).to_be_bytes());
+        }
+        // Everything else in it stands.
+        assert_eq!(rpc.subscriptions.len(), 1);
+        assert!(
+            rpc.control_msgs
+                .iter()
+                .any(|control| matches!(control, ControlAction::Graft(_)))
+        );
+
+        // The next RPC is decoded as usual.
+        let HandlerEvent::Message {
+            invalid_messages, ..
+        } = codec.decode(&mut buf).unwrap().unwrap()
+        else {
+            panic!("Must decode a message");
+        };
+        assert_eq!(invalid_messages.len(), 1);
+        assert!(buf.is_empty());
     }
 
     #[test]

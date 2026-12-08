@@ -1,5 +1,9 @@
 ## 0.51.0
 
+- Ignore the publish messages of an RPC beyond `max_publish_messages` and process the rest of
+  the RPC, as for control messages beyond `max_control_messages`. Such an RPC used to be rejected
+  as a whole, which ended the inbound substream.
+
 - Reject a GRAFT from an explicit peer with a PRUNE for each known topic, without peer exchange,
   as the gossipsub v1.1 spec asks; the GRAFT was ignored without a reply.
   See [PR 6840](https://github.com/libp2p/rust-libp2p/pull/6840).
