@@ -52,7 +52,9 @@ use rand::seq::{IteratorRandom, SliceRandom};
 use web_time::{Instant, SystemTime};
 
 #[cfg(feature = "metrics")]
-use crate::metrics::{Churn, Config as MetricsConfig, Inclusion, Metrics, Penalty};
+use crate::metrics::{
+    Churn, Config as MetricsConfig, DuplicateOrigin, Inclusion, Metrics, Penalty,
+};
 use crate::{
     FailedMessages, MaxCountSubscriptionFilter, PublishError, SubscriptionError, TopicScoreParams,
     ValidationError,
@@ -307,6 +309,12 @@ pub struct Behaviour<
     /// duplicates from being propagated to the application and on the network.
     duplicate_cache: DuplicateCache<MessageId>,
 
+    /// The ids of the messages we published ourselves, kept for as long as the entries of
+    /// `duplicate_cache`. Only filled when metrics are enabled, to tell the duplicates of our own
+    /// messages apart from the duplicates of messages we first received from a peer.
+    #[cfg(feature = "metrics")]
+    published_message_ids: DuplicateCache<MessageId>,
+
     /// A set of connected peers, indexed by their [`PeerId`] tracking both the [`PeerKind`] and
     /// the set of [`ConnectionId`]s.
     connected_peers: HashMap<PeerId, PeerDetails>,
@@ -466,6 +474,8 @@ where
             events: VecDeque::new(),
             publish_config: privacy.into(),
             duplicate_cache: DuplicateCache::new(config.duplicate_cache_time()),
+            #[cfg(feature = "metrics")]
+            published_message_ids: DuplicateCache::new(config.duplicate_cache_time()),
             explicit_peers: HashSet::new(),
             blacklisted_peers: HashSet::new(),
             mesh: HashMap::new(),
@@ -699,6 +709,10 @@ where
         // If the message isn't a duplicate and we have sent it to some peers add it to the
         // duplicate cache and memcache.
         self.duplicate_cache.insert(msg_id.clone());
+        #[cfg(feature = "metrics")]
+        if self.metrics.is_some() {
+            self.published_message_ids.insert(msg_id.clone());
+        }
         self.mcache.put(&msg_id, raw_message.clone());
 
         // Consider the message as delivered for gossip promises.
@@ -1994,6 +2008,15 @@ where
 
         if !self.duplicate_cache.insert(msg_id.clone()) {
             tracing::debug!(message_id=%msg_id, "Message already received, ignoring");
+            #[cfg(feature = "metrics")]
+            if let Some(metrics) = self.metrics.as_mut() {
+                let origin = if self.published_message_ids.contains(&msg_id) {
+                    DuplicateOrigin::Published
+                } else {
+                    DuplicateOrigin::Received
+                };
+                metrics.msg_recvd_duplicate(&message.topic, origin, raw_message.raw_protobuf_len());
+            }
             if let PeerScoreState::Active(peer_score) = &mut self.peer_score {
                 peer_score.duplicated_message(propagation_source, &msg_id, &message.topic);
             }

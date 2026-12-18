@@ -1,4 +1,8 @@
 ## 0.51.0
+- Add the `topic_msg_recv_duplicate_counts` and `topic_msg_recv_duplicate_bytes` metrics, which
+  record the duplicate messages received on each topic. Their `origin` label tells whether the
+  node published the message itself (`Published`) or first received it from a peer (`Received`).
+
 - Act on received IDONTWANT control messages in the `ConnectionHandler`, on the connection's own
   task, instead of in the behaviour.
   See [PR XXXX](https://github.com/libp2p/rust-libp2p/pull/XXXX).
